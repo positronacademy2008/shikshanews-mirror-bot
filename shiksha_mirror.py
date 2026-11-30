@@ -643,6 +643,42 @@ def build_caption_with_handle_replace(
     return _strip_unwanted_web_links(caption, safe_wp)
 
 
+def _send_cached_media(
+    self: bot.MirrorBot,
+    item: bot.FeedItem,
+    media_caption: str,
+    fallback_text: str,
+) -> bool:
+    """Send photo/pdf from _TELETHON_MEDIA_CACHE if enclosure_url is a cache key.
+    Returns True if handled from cache, False otherwise."""
+    cache_key = item.enclosure_url or ""
+    if cache_key not in _TELETHON_MEDIA_CACHE:
+        return False
+    media_bytes, mime = _TELETHON_MEDIA_CACHE[cache_key]
+    clean_caption = run_bot._strip_media_urls(media_caption, cache_key)
+    clean_fallback = run_bot._strip_media_urls(fallback_text, cache_key)
+    for index, channel in enumerate(self.config.dest_channels):
+        if index and self.config.item_delay_seconds > 0:
+            import time
+            time.sleep(self.config.item_delay_seconds)
+        if mime.startswith("image/"):
+            try:
+                branded_bytes, branded_mime = run_bot.brand_image_bytes(
+                    media_bytes, mime, run_bot._brand_config()
+                )
+                self.telegram.send_photo(channel, branded_bytes, clean_caption, branded_mime)
+            except Exception as exc:
+                LOGGER.warning("Cached photo send failed for %s: %s", channel, exc)
+                self.telegram.send_text(channel, clean_fallback)
+        elif mime == "application/pdf" or mime.startswith("application/"):
+            try:
+                self.telegram.send_document(channel, media_bytes, "document.pdf", clean_caption)
+            except Exception as exc:
+                LOGGER.warning("Cached PDF send failed for %s: %s", channel, exc)
+                self.telegram.send_text(channel, clean_fallback)
+    return True
+
+
 def dispatch_telegram_clean(
     self: bot.MirrorBot,
     item: bot.FeedItem,
@@ -651,16 +687,49 @@ def dispatch_telegram_clean(
     caption_source_url: str,
 ) -> None:
     safe_wp = _allowed_site_url(wp_link)
-    run_bot.dispatch_telegram(self, item, safe_wp, [], "")
+
+    # Build captions
+    clean_text = bot.remove_spam_urls_from_text(item.text or "")
+    media_caption = build_caption_with_handle_replace(
+        item.title,
+        clean_text,
+        clean_text,
+        safe_wp,
+        "",
+        [],
+        self.config,
+        900,
+        item.enclosure_url,
+    )
+    text_caption = build_caption_with_handle_replace(
+        item.title,
+        clean_text,
+        clean_text,
+        safe_wp,
+        "",
+        [],
+        self.config,
+        3900,
+        item.enclosure_url,
+    )
+
+    # Try cached media first (Telethon-downloaded photo/PDF)
+    if item.enclosure_url and _send_cached_media(self, item, media_caption, text_caption):
+        LOGGER.info("Sent cached Telethon media for: %s", item.title[:80])
+    else:
+        # Normal dispatch
+        run_bot.dispatch_telegram(self, item, safe_wp, [], "")
+
+    # Send extra PDFs if any
     extra_pdfs = [url for url in getattr(item, "extra_pdf_urls", []) or [] if url and url != item.enclosure_url]
     if not extra_pdfs:
         return
     primary_url = item.enclosure_url
     primary_type = item.enclosure_type
-    caption = build_caption_with_handle_replace(
+    extra_caption = build_caption_with_handle_replace(
         item.title,
-        item.text,
-        item.text,
+        clean_text,
+        clean_text,
         safe_wp,
         "",
         [],
@@ -672,10 +741,52 @@ def dispatch_telegram_clean(
         for pdf_url in extra_pdfs:
             item.enclosure_url = pdf_url
             item.enclosure_type = "application/pdf"
-            self.send_pdf_item(item, caption, caption)
+            if not _send_cached_media(self, item, extra_caption, extra_caption):
+                self.send_pdf_item(item, extra_caption, extra_caption)
     finally:
         item.enclosure_url = primary_url
         item.enclosure_type = primary_type
+
+
+def _telethon_media_to_enclosure(m: Any) -> tuple[str, str]:
+    """Extract enclosure_url and enclosure_type from a Telethon message.
+
+    For photos: returns a t.me CDN URL constructed from message id.
+    For documents (PDF etc.): returns a t.me CDN URL with correct mime.
+    Returns ("", "") if no usable media.
+    """
+    try:
+        from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument  # type: ignore
+    except ImportError:
+        return "", ""
+
+    media = getattr(m, "media", None)
+    if media is None:
+        return "", ""
+
+    # --- Photo ---
+    if isinstance(media, MessageMediaPhoto):
+        # Build a usable CDN-style URL — bot will download via fetch_source_context
+        # or Telethon download_media. Use t.me message link as enclosure_url with
+        # a special marker; actual bytes fetched later in send_image_item via session.
+        # Better: expose the photo file_id as a t.me/c/ style URL.
+        channel_name = "ShikshaVibhag"
+        enclosure_url = f"https://t.me/{channel_name}/{m.id}?media=photo"
+        return enclosure_url, "image/jpeg"
+
+    # --- Document (PDF, etc.) ---
+    if isinstance(media, MessageMediaDocument):
+        doc = media.document
+        mime = getattr(doc, "mime_type", "") or "application/octet-stream"
+        channel_name = "ShikshaVibhag"
+        enclosure_url = f"https://t.me/{channel_name}/{m.id}?media=document"
+        return enclosure_url, mime
+
+    return "", ""
+
+
+# Cache of downloaded Telethon media bytes: message_guid -> (bytes, mime_type)
+_TELETHON_MEDIA_CACHE: dict[str, tuple[bytes, str]] = {}
 
 
 def _load_feed_via_telethon(self: bot.MirrorBot) -> tuple[list[bot.FeedItem], str]:
@@ -686,8 +797,10 @@ def _load_feed_via_telethon(self: bot.MirrorBot) -> tuple[list[bot.FeedItem], st
     if tg_session and tg_api_id and tg_api_hash:
         try:
             import asyncio
+            import io
             from telethon import TelegramClient
             from telethon.sessions import StringSession
+            from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument  # noqa
 
             LOGGER.info("Fetching feed directly from @ShikshaVibhag using Telethon user session...")
             channel_name = "ShikshaVibhag"
@@ -705,14 +818,52 @@ def _load_feed_via_telethon(self: bot.MirrorBot) -> tuple[list[bot.FeedItem], st
                     title = first_line[:120] if first_line else "Educational Update"
                     guid = f"https://t.me/{channel_name}/{m.id}"
                     content = m.text or ""
+
+                    # --- Extract media ---
+                    enclosure_url = ""
+                    enclosure_type = ""
+                    if m.media:
+                        media = m.media
+                        if isinstance(media, MessageMediaPhoto):
+                            # Download photo bytes and cache them
+                            try:
+                                buf = io.BytesIO()
+                                await client.download_media(media, file=buf)
+                                photo_bytes = buf.getvalue()
+                                if photo_bytes:
+                                    cache_key = guid + ":photo"
+                                    _TELETHON_MEDIA_CACHE[cache_key] = (photo_bytes, "image/jpeg")
+                                    enclosure_url = cache_key
+                                    enclosure_type = "image/jpeg"
+                                    LOGGER.info("Cached photo for msg %s (%d bytes)", m.id, len(photo_bytes))
+                            except Exception as dl_exc:
+                                LOGGER.warning("Photo download failed for msg %s: %s", m.id, dl_exc)
+
+                        elif isinstance(media, MessageMediaDocument):
+                            doc = media.document
+                            mime = getattr(doc, "mime_type", "") or "application/octet-stream"
+                            if mime == "application/pdf" or mime.startswith("image/"):
+                                try:
+                                    buf = io.BytesIO()
+                                    await client.download_media(media, file=buf)
+                                    doc_bytes = buf.getvalue()
+                                    if doc_bytes:
+                                        cache_key = guid + ":" + mime
+                                        _TELETHON_MEDIA_CACHE[cache_key] = (doc_bytes, mime)
+                                        enclosure_url = cache_key
+                                        enclosure_type = mime
+                                        LOGGER.info("Cached document (%s) for msg %s (%d bytes)", mime, m.id, len(doc_bytes))
+                                except Exception as dl_exc:
+                                    LOGGER.warning("Document download failed for msg %s: %s", m.id, dl_exc)
+
                     item = bot.FeedItem(
                         guid=guid,
                         title=title,
                         text=content,
                         html_content=f"<p>{content}</p>",
                         source_url=guid,
-                        enclosure_url="",
-                        enclosure_type=""
+                        enclosure_url=enclosure_url,
+                        enclosure_type=enclosure_type,
                     )
                     items.append(item)
                 await client.disconnect()
