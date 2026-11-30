@@ -1,4 +1,4 @@
-﻿"""Shiksha News Rajasthan mirror bot â€” indianaukrihelp.com pages to positronacademy.in."""
+"""Shiksha News Rajasthan mirror bot â€” indianaukrihelp.com pages to positronacademy.in."""
 from __future__ import annotations
 
 import logging
@@ -310,6 +310,8 @@ def _enrich_media_attachment(
     session: requests.Session | None,
     feed_url: str,
 ) -> None:
+    if item.enclosure_url and item.enclosure_url in _TELETHON_MEDIA_CACHE:
+        return
     _normalize_media_enclosure(item, session, feed_url)
     if item.enclosure_url and (_has_valid_photo(item) or _has_valid_pdf(item)):
         return
@@ -332,6 +334,9 @@ def _has_valid_pdf(item: bot.FeedItem) -> bool:
     url = item.enclosure_url or ""
     if not url:
         return False
+    if url in _TELETHON_MEDIA_CACHE:
+        _, mime = _TELETHON_MEDIA_CACHE[url]
+        return mime == "application/pdf"
     ctype = bot.normalize_mime(item.enclosure_type)
     if ctype.startswith("image/"):
         return False
@@ -342,6 +347,9 @@ def _has_valid_photo(item: bot.FeedItem) -> bool:
     url = item.enclosure_url or ""
     if not url:
         return False
+    if url in _TELETHON_MEDIA_CACHE:
+        _, mime = _TELETHON_MEDIA_CACHE[url]
+        return mime.startswith("image/")
     ctype = bot.normalize_mime(item.enclosure_type)
     if ctype.startswith("image/") and _is_attachable_image_url(url):
         return True
@@ -356,6 +364,9 @@ def send_pdf_item_with_image_fallback(
     media_caption: str,
     fallback_text: str,
 ) -> None:
+    if item.enclosure_url and item.enclosure_url in _TELETHON_MEDIA_CACHE:
+        _send_cached_media(self, item, media_caption, fallback_text)
+        return
     try:
         response = self.session.get(
             item.enclosure_url,
